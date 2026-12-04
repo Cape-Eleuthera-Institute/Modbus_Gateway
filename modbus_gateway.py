@@ -14,10 +14,13 @@ import socket
 import threading
 import time
 import struct
+import select
+
 
 from dotenv import load_dotenv
 from pymodbus.client import ModbusTcpClient
 from pymodbus.exceptions import ConnectionException, ModbusException
+from collections import deque
 
 # ---------------------------------------------------------------------------
 # Configuration (env overrides where noted)
@@ -53,8 +56,13 @@ TAGO_TTL_RECONNECT_BEFORE = _float_env("TAGO_TTL_RECONNECT_BEFORE", 9.0)
 # Optional periodic full Tago reconnect for hygiene (independent of TTL churn).
 RECONNECT_INTERVAL_SEC = int(os.getenv("TAGO_SCHEDULED_RECONNECT_SEC", "3600"))
 
+# Tago variables
 TAGO_HOST = "tcp.tip.us-e1.tago.io"
 TAGO_PORT = 5693
+TAGO_MAX_RPM = int(os.getenv("TAGO_MAX_RPM", "1000")) # max plan uplink RPM
+TAGO_MAX_CONNS_PER_IP = int(os.getenv("TAGO_MAX_CONNS_PER_IP", "20"))  # max plan per-IP limit
+
+
 DEVICES_FILE = "pollees.csv"
 LOG_FILE = "poller.log"
 LAST_VALUES_FILE = "last_values.json"
@@ -86,6 +94,108 @@ if DRY_RUN:
     _stream_handler.setFormatter(_formatter)
     log.addHandler(_stream_handler)
     log.warning("DRY RUN MODE — no data will be sent to TagoIO. Frames will be logged only.")
+
+# ---------------------------------------------------------------------------
+# Tago usage monitor (RPM + connection tracking + rate_limited diagnosis)
+# ---------------------------------------------------------------------------
+
+class TagoUsageMonitor:
+    WINDOW = 60
+
+    def __init__(self, max_rpm, max_conns):
+        self.max_rpm = max_rpm
+        self.max_conns = max_conns
+        self._lock = threading.Lock()
+        self._pushes = deque()    # timestamps of PUSH frames (PING is exempt, so not counted)
+        self._connects = deque()  # timestamps of new TCP connections
+        self._open = set()        # sockets we currently hold open
+        self._peak_rpm = 0
+
+    def _trim(self, dq, now):
+        cutoff = now - self.WINDOW
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+
+    def record_push(self):
+        now = time.time()
+        with self._lock:
+            self._pushes.append(now)
+            self._trim(self._pushes, now)
+            self._peak_rpm = max(self._peak_rpm, len(self._pushes))
+
+    def record_connect(self, sock):
+        now = time.time()
+        with self._lock:
+            self._connects.append(now)
+            self._trim(self._connects, now)
+            self._open.add(sock)
+
+    def record_close(self, sock):
+        with self._lock:
+            self._open.discard(sock)
+
+    def snapshot(self):
+        now = time.time()
+        with self._lock:
+            self._trim(self._pushes, now)
+            self._trim(self._connects, now)
+            return {
+                "rpm": len(self._pushes),
+                "peak_rpm": self._peak_rpm,
+                "new_conns_60s": len(self._connects),
+                "open_conns": len(self._open),
+            }
+
+    def log_report(self):
+        s = self.snapshot()
+        msg = ("Tago usage: PUSH last 60s=%d/%d (peak %d), open conns=%d/%d, new conns last 60s=%d"
+               % (s["rpm"], self.max_rpm, s["peak_rpm"], s["open_conns"],
+                  self.max_conns, s["new_conns_60s"]))
+        if s["rpm"] >= 0.8 * self.max_rpm or s["open_conns"] >= 0.8 * self.max_conns:
+            log.warning(msg + " [NEAR LIMIT]")
+        else:
+            log.info(msg)
+
+    @staticmethod
+    def _server_closed(sock, wait=0.5):
+        """True if the server closed the socket (peek returns empty bytes)."""
+        try:
+            readable, _, _ = select.select([sock], [], [], wait)
+            if not readable:
+                return False
+            return sock.recv(1, socket.MSG_PEEK) == b""
+        except OSError:
+            return True
+
+    def diagnose_rate_limit(self, sock, frame):
+        kind = frame.split("|", 1)[0]
+        s = self.snapshot()
+        closed = self._server_closed(sock)
+
+        if kind == "PING":
+            verdict = "PER-IP CONNECTIONS (PING is exempt from RPM)"
+        elif closed:
+            verdict = "PER-IP CONNECTIONS (server closed the socket; RPM errors do not close it)"
+        elif s["rpm"] >= 0.8 * self.max_rpm:
+            verdict = "RPM EXCEEDED (socket still open and PUSH rate is near the cap)"
+        else:
+            verdict = "UNCLEAR (socket open, RPM below cap). Check Tago's view of connections"
+
+        log.error(
+            "rate_limited on %s frame -> %s | PUSH last 60s=%d/%d, open conns=%d/%d, "
+            "new conns last 60s=%d",
+            kind, verdict, s["rpm"], self.max_rpm,
+            s["open_conns"], self.max_conns, s["new_conns_60s"],
+        )
+
+
+usage = TagoUsageMonitor(TAGO_MAX_RPM, TAGO_MAX_CONNS_PER_IP)
+
+
+def _usage_reporter(interval=60):
+    while True:
+        time.sleep(interval)
+        usage.log_report()
 
 # ---------------------------------------------------------------------------
 # Encoding
@@ -352,6 +462,7 @@ def connect_tago(name="", *, log_success=True):
                     log.warning("[%s] Keepalive option %s unsupported (%s)", name, opt_name, e)
             sock.settimeout(10)
             sock.connect((TAGO_HOST, TAGO_PORT))
+            usage.record_connect(sock) # record number of sockets
             msg = f"[{name}] Connected to TagoIO (attempt {attempt})"
             log.info(msg) if log_success else log.debug(msg)
             return sock
@@ -362,11 +473,8 @@ def connect_tago(name="", *, log_success=True):
 
 
 def send_frame(sock, frame, ack_timeout=8):
-    """
-    Send one line-terminated frame; return ACK text or empty string on recv timeout.
-    In DRY_RUN (sock is None), nothing is sent over the wire — the frame is logged
-    and a simulated "OK" ack is returned so the rest of the loop behaves normally.
-    """
+    if frame.startswith("PUSH|"):
+        usage.record_push()
     if DRY_RUN:
         log.info("[dry-run] Would send: %s", frame.strip())
         return "OK (simulated)"
@@ -374,11 +482,17 @@ def send_frame(sock, frame, ack_timeout=8):
     previous_timeout = sock.gettimeout()
     try:
         sock.settimeout(ack_timeout)
-        return sock.recv(1024).decode().strip()
+        ack = sock.recv(1024).decode().strip()
+        if "rate_limited" in ack:
+            usage.diagnose_rate_limit(sock, frame)
+        return ack
     except socket.timeout:
         return ""
     finally:
-        sock.settimeout(previous_timeout)
+        try:
+            sock.settimeout(previous_timeout)
+        except OSError:
+            pass
 
 
 def reconnect_tago(device, *, log_connect=True):
@@ -394,6 +508,7 @@ def reconnect_tago(device, *, log_connect=True):
             old.close()
         except OSError:
             pass
+        usage.record_close(old) 
     device["tago_socket"] = connect_tago(name, log_success=log_connect)
     device["tago_connect_time"] = time.time()
     ping_frame = f"PING|{AUTH_HASH}|{device['default_serial']}\n"
@@ -518,7 +633,8 @@ def run_device(device):
                     device["last_values"][point["variable"]] = value
 
     first_modbus_poll = True
-
+    threading.Thread(target=_usage_reporter, daemon=True).start()
+    
     while True:
         if time.time() < device["cooldown_until"]:
             rem = device["cooldown_until"] - time.time()
