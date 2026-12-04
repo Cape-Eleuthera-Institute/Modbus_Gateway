@@ -633,8 +633,7 @@ def run_device(device):
                     device["last_values"][point["variable"]] = value
 
     first_modbus_poll = True
-    threading.Thread(target=_usage_reporter, daemon=True).start()
-    
+
     while True:
         if time.time() < device["cooldown_until"]:
             rem = device["cooldown_until"] - time.time()
@@ -783,6 +782,8 @@ state = load_last_values_state(LAST_VALUES_FILE)
 for _dev in devices:
     threading.Thread(target=run_device, args=(devices[_dev],), daemon=True).start()
     log.info("Started thread for [%s]", devices[_dev]["name"])
+
+threading.Thread(target=_usage_reporter, daemon=True).start()
 
 try:
     while True:
