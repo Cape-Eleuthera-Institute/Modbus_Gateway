@@ -475,7 +475,7 @@ def upload_valve_states(valve_states,serial):
     )
     # The code below is used to send data to Tago which should alter button states
     #TODO: Replace AUTH_HASH with specific controller autherisation key
-    frame = f"PUSH|{AUTH_HASH}|{serial}|{payload}\n"
+    frame = f"PUSH|{AUTH_HASH}|{serial}|[{payload}]\n"
     tago_socket = connect_tago("Valve States")
     try:
         ack = send_frame(tago_socket, frame)
