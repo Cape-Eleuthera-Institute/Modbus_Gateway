@@ -129,7 +129,8 @@ def decode_register_value(registers, device_type, data_type_device):
 # ---------------------------------------------------------------------------
 # Persisted state (deltas across restarts)
 # ---------------------------------------------------------------------------
-
+# We create a dictionary that we will use to tap off depth sensor readings used by the controller script
+depth_sensor_data = {}
 
 def load_last_values_state(filepath):
     if not os.path.exists(filepath):
@@ -466,11 +467,50 @@ def maintain_tago_socket_during_idle(device, total_sleep_seconds):
     if time.time() - device["tago_connect_time"] >= TAGO_TTL_RECONNECT_BEFORE - margin:
         log.debug("[%s] Refreshing Tago session before uplink (near TTL)", name)
         reconnect_tago(device, log_connect=False)
+# Code below is method for uploading button states to tago
+def upload_valve_states(valve_states,serial):
+    payload = ";".join(
+        f"{valve}={'open' if state else 'close'}"
+        for valve, state in valve_states.items()
+    )
+    # The code below is used to send data to Tago which should alter button states
+    #TODO: Replace AUTH_HASH with specific controller autherisation key
+    frame = f"PUSH|{AUTH_HASH}|{serial}|{payload}\n"
+    tago_socket = connect_tago("Valve States")
+    try:
+        ack = send_frame(tago_socket, frame)
+        if not ack or "ERR" in ack:
+            raise ConnectionError("Valve state upload failed")
 
+        return ack
 
+    finally:
+        if tago_socket is not None:
+            tago_socket.close()
+# Code to establish a connection with the controller script goes here:
+def controller_portal():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as controller_server:
+        controller_server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        controller_server.bind(("127.0.0.1", 5001)) #Safe to go on Github, THIS IS A LOOPBACK ADDRESS
+        controller_server.listen()
+        print("Controller portal: listening")
+        while True:
+            conn, addr = controller_server.accept()
+            with conn:
+                conn.settimeout(5)
+                try:
+                    with conn.makefile("rb") as reader:
+                        request = reader.readline().decode().strip()
+                    if request == "get_depth_sensors":
+                        depths = depth_sensor_data
+                        response = json.dumps(depths) + "\n"
+                        conn.sendall(response.encode())
+                    else:
+                        data = json.loads(request)
+                        device_serial = data["serial"]
 
-
-
+                except Exception:
+                    logging.exception("Controller portal: failed")
 
 # ---------------------------------------------------------------------------
 # Per-device thread
@@ -588,7 +628,8 @@ def run_device(device):
                 value = decode_register_value(reg_result.registers, device["device_type"], point["data_type_device"])
                 variable_name = point["variable"]
                 previous_value = device["last_values"].get(variable_name)
-
+                if variable_name.startswith("ds"): # we tap off the depth sensor data here
+                    depth_sensor_data[variable_name] = value
                 encoding = point.get("encoding", "uint16") #uint16 as default if no encoding provided
 
                 delta = compute_delta(value, previous_value)
@@ -667,7 +708,9 @@ state = load_last_values_state(LAST_VALUES_FILE)
 for _dev in devices:
     threading.Thread(target=run_device, args=(devices[_dev],), daemon=True).start()
     log.info("Started thread for [%s]", devices[_dev]["name"])
-
+#start a separate thread for the controller
+controller_thread = threading.Thread(target=controller_portal, daemon=True).start()
+log.info("Started thread for controller portal..." )
 try:
     while True:
         time.sleep(1)
