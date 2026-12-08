@@ -469,6 +469,29 @@ def maintain_tago_socket_during_idle(device, total_sleep_seconds):
         reconnect_tago(device, log_connect=False)
 # Code below is method for uploading button states to tago
 def upload_valve_states(valve_states,serial):
+    """
+    Upload cistern valve states to TagoIO to synchronise
+    the dashboard buttons with the controller's stored states.
+
+    Converts Boolean valve states into "open" or "close"
+    strings and constructs a PUSH frame containing the
+    authorisation key, device serial number and valve payload.
+
+    Establishes a connection with TagoIO, transmits the frame
+    and checks the acknowledgement before closing the socket.
+
+    Args:
+        valve_states (dict): Valve names mapped to their
+            Boolean states (True = open, False = closed).
+        serial (str): Serial number of the associated device.
+
+    Returns:
+        str: Acknowledgement received from the server.
+
+    Raises:
+        ConnectionError: If no acknowledgement is received
+            or the server returns an error.
+    """
     payload = ";".join(
         f"{valve}={'open' if state else 'close'}"
         for valve, state in valve_states.items()
@@ -489,6 +512,30 @@ def upload_valve_states(valve_states,serial):
             tago_socket.close()
 # Code to establish a connection with the controller script goes here:
 def controller_portal():
+    """
+    Manage inter-process communication between the gateway
+    and the controller.
+
+    Establishes a local TCP server on the loopback address
+    and continuously listens for incoming controller requests.
+
+    The portal is designed to handle two types of requests:
+
+        1. Depth sensor requests:
+           Returns the latest available depth sensor readings
+           to the controller in JSON format.
+
+        2. Valve state updates:
+           Receives a JSON payload containing the device serial
+           number and updated valve states for synchronisation
+           with TagoIO.
+
+    Each incoming connection has a five-second socket timeout.
+    Exceptions encountered during request processing are logged.
+
+    Designed to run continuously in a separate thread without
+    blocking the gateway's data acquisition operations.
+    """
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as controller_server:
         controller_server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         controller_server.bind(("127.0.0.1", 5001)) #Safe to go on Github, THIS IS A LOOPBACK ADDRESS
