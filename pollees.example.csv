@@ -1,3 +1,4 @@
-variable_id,address,count,calculate_delta,device_id,serial,device_type,protocol,ip,port,connection_id
-variable_name1,16,1,N,NA,EXAMPLE_SERIAL001,adam6051,tcp,EXAMPLE_IP1,502,connection_name1
-variable_name2,804,2,Y,1,EXAMPLE_SERIAL_002,elkor_wattsOn,rtu_over_tcp,EXAMPLE_IP2,4660,connection_name2
+variable_id,address,count,calculate_delta,device_id,serial,device_type,data_type_device,protocol,ip,port,connection_id
+variable_name1,16,1,N,NA,EXAMPLE_SERIAL001,adam6051,NA,tcp,EXAMPLE_IP1,502,connection_name1
+variable_name2,804,2,Y,1,EXAMPLE_SERIAL_002,elkor_wattsOn,NA,rtu_over_tcp,EXAMPLE_IP2,4660,connection_name2
+variable_name3,71,1,Y,1,EXAMPLE_SERIAL_003,solark,uint16,rtu_over_tcp,EXAMPLE_IP3,26,connection_name3
